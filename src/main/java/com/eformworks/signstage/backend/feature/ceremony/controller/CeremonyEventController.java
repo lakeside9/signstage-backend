@@ -368,17 +368,19 @@ public class CeremonyEventController {
 
     @Operation(
             summary = "서명매핑확인",
-            description = "시작 전(DRAFT/READY) 행사에서, 매핑된 서명란마다 배정된 서명자의 소속명(5자)을 자동으로 채워 넣는다. "
-                    + "이미 서명(또는 이전 확인 결과)이 있는 서명란은 건드리지 않는다. 진행 중이거나 종료된 행사는 거부한다."
+            description = "시작 전(DRAFT/READY) 행사에서, 매핑된 서명란마다 배정된 서명자의 이름 또는 소속명(최대 20자)을 자동으로 채워 넣는다. "
+                    + "이전 확인 문구는 교체하고 실제 서명은 보존한다. 진행 중이거나 종료된 행사는 거부한다."
     )
     @PostMapping("/{eventId}/signature-mapping-check")
     public ApiResponse<Void> runSignatureMappingCheck(
             @AuthenticationPrincipal CurrentUser currentUser,
             @PathVariable Long organizationId,
             @PathVariable Long ceremonyId,
-            @PathVariable Long eventId
+            @PathVariable Long eventId,
+            @RequestBody(required = false) CeremonyEventDto.Request.SignatureMappingCheck request
     ) {
-        ceremonyEventService.runSignatureMappingCheck(organizationId, ceremonyId, eventId, currentUser.userId());
+        ceremonyEventService.runSignatureMappingCheck(organizationId, ceremonyId, eventId, currentUser.userId(),
+                request == null ? null : request.label());
         return ApiResponse.success(null, traceIdProvider.getTraceId());
     }
 

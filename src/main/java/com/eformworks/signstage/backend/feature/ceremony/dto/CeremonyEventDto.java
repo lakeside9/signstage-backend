@@ -15,7 +15,11 @@ public final class CeremonyEventDto {
     private CeremonyEventDto() {
     }
 
+    public enum SignatureMappingLabel { ORGANIZATION, NAME }
+
     public static final class Request {
+
+        public record SignatureMappingCheck(SignatureMappingLabel label) {}
 
         private Request() {
         }

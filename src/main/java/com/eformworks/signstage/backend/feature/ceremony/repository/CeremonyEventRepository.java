@@ -44,6 +44,10 @@ public interface CeremonyEventRepository extends JpaRepository<CeremonyEvent, Lo
 
     Optional<CeremonyEvent> findByAccessKey(String accessKey);
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select e from CeremonyEvent e where e.accessKey = :accessKey")
+    Optional<CeremonyEvent> findByAccessKeyForUpdate(@Param("accessKey") String accessKey);
+
     /**
      * 행 잠금(SELECT ... FOR UPDATE)으로 조회 — {@code SignerPortalService.completeSignature}가
      * "이 이벤트의 필수 서명자 전원이 방금 완료로 전환됐는가"를 판정하기 전에 이 잠금을 먼저

@@ -98,6 +98,18 @@ public class SignerPortalController {
         return ApiResponse.success(response, traceIdProvider.getTraceId());
     }
 
+    @Operation(summary = "서명란 하나의 획 교체 및 완료 판정")
+    @PostMapping("/fields/{fieldId}/signature")
+    public ApiResponse<List<StrokeDataDto.Response.StrokeSummary>> replaceSignature(
+            @PathVariable String eventAccessKey,
+            @PathVariable String signerAccessKey,
+            @PathVariable Long fieldId,
+            @Valid @RequestBody SignerPortalDto.Request.ReplaceSignature request
+    ) {
+        return ApiResponse.success(signerPortalService.replaceSignature(eventAccessKey, signerAccessKey, fieldId, request.strokes()),
+                traceIdProvider.getTraceId());
+    }
+
     @Operation(summary = "서명 스트로크 제출", description = "본인에게 배정된, 이 하위 행사에 매핑된 서명란만 제출할 수 있다.")
     @SecurityRequirements(value = {})
     @PostMapping("/strokes")

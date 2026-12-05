@@ -10,6 +10,7 @@ import com.eformworks.signstage.backend.feature.ceremony.entity.CeremonyEvent;
 import com.eformworks.signstage.backend.feature.ceremony.entity.CeremonyEventAction;
 import com.eformworks.signstage.backend.feature.ceremony.entity.CeremonyEventLog;
 import com.eformworks.signstage.backend.feature.ceremony.entity.CeremonyEventStatus;
+import com.eformworks.signstage.backend.feature.ceremony.entity.CeremonyEventType;
 import com.eformworks.signstage.backend.feature.ceremony.entity.CeremonyTemplate;
 import com.eformworks.signstage.backend.feature.ceremony.entity.Signer;
 import com.eformworks.signstage.backend.feature.ceremony.entity.StrokeData;
@@ -23,6 +24,10 @@ import com.eformworks.signstage.backend.feature.ceremony.repository.CeremonyTemp
 import com.eformworks.signstage.backend.feature.ceremony.repository.SignerRepository;
 import com.eformworks.signstage.backend.feature.ceremony.repository.StrokeDataRepository;
 import com.eformworks.signstage.backend.feature.ceremony.repository.TemplateFieldRepository;
+import com.eformworks.signstage.backend.core.error.CommonErrorCode;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -168,32 +173,83 @@ public class SignerPortalService {
         );
     }
 
+    private static final ObjectMapper STROKE_JSON = new ObjectMapper()
+            .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
+    private void validateStroke(String rawData) {
+        if (rawData == null || rawData.length() > 100_000) {
+            throw new ApplicationException(CommonErrorCode.INVALID_REQUEST);
+        }
+        try {
+            JsonNode points = STROKE_JSON.readTree(rawData);
+            if (points == null || !points.isArray() || points.isEmpty()) {
+                throw new ApplicationException(CommonErrorCode.INVALID_REQUEST);
+            }
+            for (JsonNode point : points) {
+                if (!point.isArray() || point.size() != 2 || !point.get(0).isNumber() || !point.get(1).isNumber()) {
+                    throw new ApplicationException(CommonErrorCode.INVALID_REQUEST);
+                }
+            }
+        } catch (JsonProcessingException e) {
+            throw new ApplicationException(CommonErrorCode.INVALID_REQUEST);
+        }
+    }
+
+    @Transactional
+    public List<StrokeDataDto.Response.StrokeSummary> replaceSignature(
+            String eventAccessKey, String signerAccessKey, Long fieldId, List<String> strokes
+    ) {
+        PortalContext context = resolveWriteContext(eventAccessKey, signerAccessKey);
+        TemplateField field = assignedContractField(context, fieldId);
+        if (strokes == null || strokes.isEmpty() || strokes.size() > 500) {
+            throw new ApplicationException(CommonErrorCode.INVALID_REQUEST);
+        }
+        strokes.forEach(this::validateStroke);
+        Long eventId = context.event().getId();
+        Long signerId = context.signer().getId();
+        strokeDataRepository.deleteAllByCeremonyEventIdAndSignerIdAndTemplateFieldId(eventId, signerId, fieldId);
+        ceremonyRealtimeNotifier.notifySignatureCleared(eventId, signerId, fieldId);
+        List<StrokeDataDto.Response.StrokeSummary> saved = new ArrayList<>();
+        for (String rawData : strokes) {
+            saved.add(toStrokeSummary(saveStroke(context, field, saved.size(), rawData)));
+        }
+        ceremonyEventLogRepository.save(CeremonyEventLog.builder()
+                .ceremonyEvent(context.event()).actorType(ActorType.SIGNER).actorId(signerId)
+                .eventAction(CeremonyEventAction.SIGNATURE_REPLACE).targetSigner(context.signer())
+                .message("templateFieldId=" + fieldId).build());
+        if (allTargetsSigned(context)) {
+            recordCompletion(context);
+        } else {
+            ceremonyEventSignerStateService.markSigning(context.event(), context.signer());
+        }
+        return saved;
+    }
+
     @Transactional
     public SignerPortalDto.Response.StrokeSubmitted submitStroke(
             String eventAccessKey,
             String signerAccessKey,
             SignerPortalDto.Request.SubmitStroke request
     ) {
-        PortalContext context = resolvePortalContext(eventAccessKey, signerAccessKey);
-
-        if (context.event().getStatus() != CeremonyEventStatus.STARTED) {
-            throw new ApplicationException(CeremonyErrorCode.EVENT_NOT_IN_PROGRESS);
+        PortalContext context = resolveWriteContext(eventAccessKey, signerAccessKey);
+        TemplateField field = assignedContractField(context, request.getTemplateFieldId());
+        validateStroke(request.getRawData());
+        if (request.getStrokeSeq() < 0 || request.getStrokeSeq() >= 500 ||
+                strokeDataRepository.countByCeremonyEventIdAndSignerIdAndTemplateFieldId(
+                        context.event().getId(), context.signer().getId(), field.getId()) >= 500) {
+            throw new ApplicationException(CommonErrorCode.INVALID_REQUEST);
         }
+        StrokeData stroke = saveStroke(context, field, request.getStrokeSeq(), request.getRawData());
+        return new SignerPortalDto.Response.StrokeSubmitted(stroke.getId(), field.getId(), stroke.getStrokeSeq(), stroke.getCreatedAt());
+    }
 
-        TemplateField field = templateFieldRepository.findById(request.getTemplateFieldId())
-                .orElseThrow(() -> new ApplicationException(CeremonyErrorCode.TEMPLATE_FIELD_NOT_FOUND));
-
-        checkFieldMappedToEvent(context.event(), field);
-        if (field.getSigner() == null || !field.getSigner().getId().equals(context.signer().getId())) {
-            throw new ApplicationException(CeremonyErrorCode.PORTAL_FIELD_NOT_ASSIGNED_TO_SIGNER);
-        }
-
+    private StrokeData saveStroke(PortalContext context, TemplateField field, int seq, String rawData) {
         StrokeData stroke = StrokeData.builder()
                 .ceremonyEvent(context.event())
                 .signer(context.signer())
                 .templateField(field)
-                .strokeSeq(request.getStrokeSeq())
-                .rawData(request.getRawData())
+                .strokeSeq(seq)
+                .rawData(rawData)
                 .build();
         strokeDataRepository.save(stroke);
 
@@ -201,9 +257,7 @@ public class SignerPortalService {
                 context.event().getId(), context.signer().getId(), field.getId(), stroke.getStrokeSeq(), stroke.getRawData()
         );
 
-        return new SignerPortalDto.Response.StrokeSubmitted(
-                stroke.getId(), field.getId(), stroke.getStrokeSeq(), stroke.getCreatedAt()
-        );
+        return stroke;
     }
 
     /**
@@ -219,18 +273,8 @@ public class SignerPortalService {
      */
     @Transactional
     public void completeSignature(String eventAccessKey, String signerAccessKey) {
-        PortalContext context = resolvePortalContext(eventAccessKey, signerAccessKey);
-
-        if (context.event().getStatus() != CeremonyEventStatus.STARTED) {
-            throw new ApplicationException(CeremonyErrorCode.EVENT_NOT_IN_PROGRESS);
-        }
-
-        List<TemplateField> requiredFields = collectRequiredFieldsForSigner(context.event(), context.signer());
-        boolean allSigned = requiredFields.stream().allMatch(field ->
-                strokeDataRepository.existsByCeremonyEventIdAndSignerIdAndTemplateFieldId(
-                        context.event().getId(), context.signer().getId(), field.getId()
-                ));
-        if (!allSigned) {
+        PortalContext context = resolveWriteContext(eventAccessKey, signerAccessKey);
+        if (!allTargetsSigned(context)) {
             throw new ApplicationException(CeremonyErrorCode.SIGNATURE_INCOMPLETE);
         }
 
@@ -238,6 +282,17 @@ public class SignerPortalService {
             throw new ApplicationException(CeremonyErrorCode.SIGNATURE_ALREADY_COMPLETED);
         }
 
+        recordCompletion(context);
+    }
+
+    private boolean allTargetsSigned(PortalContext context) {
+        List<TemplateField> targets = collectRequiredFieldsForSigner(context.event(), context.signer());
+        return !targets.isEmpty() && targets.stream().allMatch(field ->
+                strokeDataRepository.existsByCeremonyEventIdAndSignerIdAndTemplateFieldId(
+                        context.event().getId(), context.signer().getId(), field.getId()));
+    }
+
+    private void recordCompletion(PortalContext context) {
         CeremonyEventLog log = ceremonyEventLogRepository.save(
                 CeremonyEventLog.builder()
                         .ceremonyEvent(context.event())
@@ -278,18 +333,8 @@ public class SignerPortalService {
      */
     @Transactional
     public void clearFieldStroke(String eventAccessKey, String signerAccessKey, Long templateFieldId) {
-        PortalContext context = resolvePortalContext(eventAccessKey, signerAccessKey);
-
-        TemplateField field = templateFieldRepository.findById(templateFieldId)
-                .orElseThrow(() -> new ApplicationException(CeremonyErrorCode.TEMPLATE_FIELD_NOT_FOUND));
-        checkFieldMappedToEvent(context.event(), field);
-        if (field.getSigner() == null || !field.getSigner().getId().equals(context.signer().getId())) {
-            throw new ApplicationException(CeremonyErrorCode.PORTAL_FIELD_NOT_ASSIGNED_TO_SIGNER);
-        }
-
-        if (context.event().getStatus() != CeremonyEventStatus.STARTED) {
-            throw new ApplicationException(CeremonyErrorCode.EVENT_NOT_IN_PROGRESS);
-        }
+        PortalContext context = resolveWriteContext(eventAccessKey, signerAccessKey);
+        TemplateField field = assignedContractField(context, templateFieldId);
 
         strokeDataRepository.deleteAllByCeremonyEventIdAndSignerIdAndTemplateFieldId(
                 context.event().getId(), context.signer().getId(), field.getId()
@@ -320,13 +365,8 @@ public class SignerPortalService {
      */
     @Transactional
     public void resetAllFieldsForSigner(String eventAccessKey, String signerAccessKey) {
-        PortalContext context = resolvePortalContext(eventAccessKey, signerAccessKey);
-
-        if (context.event().getStatus() != CeremonyEventStatus.STARTED) {
-            throw new ApplicationException(CeremonyErrorCode.EVENT_NOT_IN_PROGRESS);
-        }
-
-        List<TemplateField> fields = collectRequiredFieldsForSigner(context.event(), context.signer());
+        PortalContext context = resolveWriteContext(eventAccessKey, signerAccessKey);
+        List<TemplateField> fields = assignedContractFields(context.event(), context.signer());
         if (fields.isEmpty()) {
             return;
         }
@@ -364,7 +404,8 @@ public class SignerPortalService {
      */
     @Transactional
     public void resetAllSignersForEvent(String eventAccessKey) {
-        CeremonyEvent event = ceremonyEventRepository.findByAccessKey(eventAccessKey)
+        CeremonyEvent event = ceremonyEventRepository.findByAccessKeyForUpdate(eventAccessKey)
+                .filter(e -> e.getCeremony().getOrganization().isDemo() && e.getEventType() != CeremonyEventType.MAIN)
                 .orElseThrow(() -> new ApplicationException(CeremonyErrorCode.PORTAL_EVENT_NOT_FOUND));
 
         for (Long signerId : ceremonyEventService.collectFinishRequiredSignerIds(event)) {
@@ -376,6 +417,20 @@ public class SignerPortalService {
     private PortalContext resolvePortalContext(String eventAccessKey, String signerAccessKey) {
         CeremonyEvent event = ceremonyEventRepository.findByAccessKey(eventAccessKey)
                 .orElseThrow(() -> new ApplicationException(CeremonyErrorCode.PORTAL_EVENT_NOT_FOUND));
+        return resolveSigner(event, signerAccessKey);
+    }
+
+    private PortalContext resolveWriteContext(String eventAccessKey, String signerAccessKey) {
+        CeremonyEvent event = ceremonyEventRepository.findByAccessKeyForUpdate(eventAccessKey)
+                .orElseThrow(() -> new ApplicationException(CeremonyErrorCode.PORTAL_EVENT_NOT_FOUND));
+        PortalContext context = resolveSigner(event, signerAccessKey);
+        if (event.getStatus() != CeremonyEventStatus.STARTED) {
+            throw new ApplicationException(CeremonyErrorCode.EVENT_NOT_IN_PROGRESS);
+        }
+        return context;
+    }
+
+    private PortalContext resolveSigner(CeremonyEvent event, String signerAccessKey) {
         Signer signer = signerRepository.findByAccessKey(signerAccessKey)
                 .orElseThrow(() -> new ApplicationException(CeremonyErrorCode.PORTAL_SIGNER_NOT_FOUND));
 
@@ -388,12 +443,10 @@ public class SignerPortalService {
         return new PortalContext(event, signer);
     }
 
-    private void checkFieldMappedToEvent(CeremonyEvent event, TemplateField field) {
-        boolean mapped = ceremonyTemplateRepository
-                .existsByCeremonyEventIdAndTemplateId(event.getId(), field.getTemplate().getId());
-        if (!mapped) {
-            throw new ApplicationException(CeremonyErrorCode.PORTAL_FIELD_NOT_MAPPED_TO_EVENT);
-        }
+    private TemplateField assignedContractField(PortalContext context, Long fieldId) {
+        return assignedContractFields(context.event(), context.signer()).stream()
+                .filter(field -> field.getId().equals(fieldId))
+                .findFirst().orElseThrow(() -> new ApplicationException(CeremonyErrorCode.PORTAL_FIELD_NOT_ASSIGNED_TO_SIGNER));
     }
 
     /**
@@ -410,13 +463,19 @@ public class SignerPortalService {
      * "서명했는데도 행사 종료 버튼이 안 켜지는" 버그로 이어졌다.
      */
     private List<TemplateField> collectRequiredFieldsForSigner(CeremonyEvent event, Signer signer) {
+        List<TemplateField> assigned = assignedContractFields(event, signer);
+        List<TemplateField> required = assigned.stream().filter(field -> Boolean.TRUE.equals(field.getIsRequired())).toList();
+        return required.isEmpty() ? assigned : required;
+    }
+
+    private List<TemplateField> assignedContractFields(CeremonyEvent event, Signer signer) {
         List<CeremonyTemplate> mappings = ceremonyTemplateRepository
                 .findAllByCeremonyEventIdAndDocumentRole(event.getId(), TemplateDocumentRole.CONTRACT);
         List<TemplateField> result = new ArrayList<>();
         for (CeremonyTemplate mapping : mappings) {
             for (TemplateField field : templateFieldRepository.findAllByTemplateId(mapping.getTemplate().getId())) {
                 boolean assignedToThisSigner = field.getSigner() != null && field.getSigner().getId().equals(signer.getId());
-                if (Boolean.TRUE.equals(field.getIsRequired()) && assignedToThisSigner) {
+                if (assignedToThisSigner) {
                     result.add(field);
                 }
             }

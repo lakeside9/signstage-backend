@@ -7,6 +7,10 @@ import com.eformworks.signstage.backend.feature.ceremony.entity.CeremonyEventSta
 import java.time.LocalDateTime;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.messaging.MessagingException;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 
@@ -24,6 +28,7 @@ import org.springframework.stereotype.Service;
  * business/ceremony-event-effect-implementation-tasks.md BE-RUNTIME-01이 추가한 신규 점(dot)
  * 표기 이벤트다 — {@link RealtimeEventDto} 클래스 주석 참고.
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class CeremonyRealtimeNotifier {
@@ -43,7 +48,7 @@ public class CeremonyRealtimeNotifier {
 
     /** {@code completionId}는 이 완료를 남긴 감사 로그 id — {@code version}과 FE-CORE 중복 제거의 근거로 함께 쓰인다. */
     public void notifySignatureCompleted(Long eventId, Long signerId, String signerName, Long completionId) {
-        send(eventId, "SIGNATURE_COMPLETED", Map.of(
+        sendSignatureAfterCommit(eventId, "SIGNATURE_COMPLETED", Map.of(
                 "signerId", signerId,
                 "signerName", signerName,
                 "completionId", completionId
@@ -97,10 +102,10 @@ public class CeremonyRealtimeNotifier {
     }
 
     public void notifySignatureCleared(Long eventId, Long signerId, Long templateFieldId) {
-        send(eventId, "SIGNATURE_CLEARED", Map.of(
+        sendSignatureAfterCommit(eventId, "SIGNATURE_CLEARED", Map.of(
                 "signerId", signerId,
                 "templateFieldId", templateFieldId
-        ));
+        ), null);
     }
 
     public void notifySignatureReplaced(Long eventId, Long signerId, String signerName) {
@@ -116,12 +121,32 @@ public class CeremonyRealtimeNotifier {
      * 제출한 그대로, 서버는 파싱하지 않고 중계만 한다).
      */
     public void notifyStrokeSubmitted(Long eventId, Long signerId, Long templateFieldId, Integer strokeSeq, String rawData) {
-        send(eventId, "SIGNATURE_STROKE_SUBMITTED", Map.of(
+        sendSignatureAfterCommit(eventId, "SIGNATURE_STROKE_SUBMITTED", Map.of(
                 "signerId", signerId,
                 "templateFieldId", templateFieldId,
                 "strokeSeq", strokeSeq,
                 "rawData", rawData
-        ));
+        ), null);
+    }
+
+    private void sendSignatureAfterCommit(Long eventId, String type, Map<String, Object> payload, Long version) {
+        Runnable publish = () -> {
+            try {
+                send(eventId, type, payload, version);
+            } catch (MessagingException e) {
+                log.warn("Signature broadcast failed. eventId={}, type={}", eventId, type, e);
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    publish.run();
+                }
+            });
+        } else {
+            publish.run();
+        }
     }
 
     /** 기존 "사실" 이벤트 전용 — 전환 기간 동안 {@code version}은 null이다. */

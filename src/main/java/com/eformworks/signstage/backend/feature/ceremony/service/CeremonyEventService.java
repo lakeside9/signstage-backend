@@ -644,19 +644,14 @@ public class CeremonyEventService {
         ceremonyEventSignerStateService.markAllPending(event, resetSigners);
     }
 
-    /**
-     * 서명매핑확인 — 시작 전(DRAFT/READY) 행사에서만, 행사 종류와 관계없이 매핑된 서명란마다
-     * 배정된 서명자의 소속(5자까지)을 텍스트로 채워 넣어 프로젝터/서명자 화면에서
-     * 필드-서명자 매핑이 맞는지 눈으로 바로 확인할 수 있게 한다. SIGNATURE_COMPLETE 로그를
-     * 남기지 않아 "행사 종료" 가능 여부나 실제 서명 진행 상황에는 전혀 영향이 없다. 이미
-     * 획이 있는 서명란(실 서명자가 그렸거나 이전 확인 결과)은 절대 덮어쓰지 않고 건너뛴다.
-     */
+    /** 시작 전 행사에서 기존 확인 문구를 교체하고, 실제 서명이 없는 배정란만 채운다. */
     @Transactional
     public void runSignatureMappingCheck(
             Long organizationId,
             Long ceremonyId,
             Long eventId,
-            Long currentUserId
+            Long currentUserId,
+            CeremonyEventDto.SignatureMappingLabel label
     ) {
         Ceremony ceremony = ceremonyAccessService.findCeremonyInOrganizationOrThrow(organizationId, ceremonyId);
         Member actingMember = ceremonyAccessService.findActiveMemberOrThrow(organizationId, currentUserId);
@@ -669,17 +664,40 @@ public class CeremonyEventService {
             throw new ApplicationException(CeremonyErrorCode.EVENT_MAPPING_CHECK_NOT_ALLOWED);
         }
 
+        Set<Long> signedFields = new HashSet<>();
+        Set<Long> clearedFields = new HashSet<>();
+        List<StrokeData> existing = strokeDataRepository.findAllByCeremonyEventId(eventId);
+        for (StrokeData stroke : existing) {
+            if (isMappingLabel(stroke.getRawData())) {
+                strokeDataRepository.delete(stroke);
+                Long fieldId = stroke.getTemplateField().getId();
+                if (clearedFields.add(fieldId)) {
+                    ceremonyRealtimeNotifier.notifySignatureCleared(eventId, stroke.getSigner().getId(), fieldId);
+                }
+            } else {
+                signedFields.add(stroke.getTemplateField().getId());
+            }
+        }
+
+        for (StrokeData stroke : existing) {
+            Long fieldId = stroke.getTemplateField().getId();
+            if (clearedFields.contains(fieldId) && signedFields.contains(fieldId) && !isMappingLabel(stroke.getRawData())) {
+                ceremonyRealtimeNotifier.notifyStrokeSubmitted(eventId, stroke.getSigner().getId(), fieldId,
+                        stroke.getStrokeSeq(), stroke.getRawData());
+            }
+        }
+
         for (CeremonyTemplate mapping : ceremonyTemplateRepository.findAllByCeremonyEventId(eventId)) {
             for (TemplateField field : templateFieldRepository.findAllByTemplateId(mapping.getTemplate().getId())) {
                 Signer signer = field.getSigner();
                 if (signer == null) {
                     continue;
                 }
-                if (strokeDataRepository.existsByCeremonyEventIdAndSignerIdAndTemplateFieldId(eventId, signer.getId(), field.getId())) {
+                if (!signedFields.add(field.getId())) {
                     continue;
                 }
 
-                String rawData = writeMappingCheckRawData(mappingCheckLabel(signer));
+                String rawData = writeMappingCheckRawData(mappingCheckLabel(signer, label));
                 strokeDataRepository.save(
                         StrokeData.builder()
                                 .ceremonyEvent(event)
@@ -707,13 +725,23 @@ public class CeremonyEventService {
                 && (isBeforeStart(event) || event.getStatus() == CeremonyEventStatus.STARTED);
     }
 
-    private String mappingCheckLabel(Signer signer) {
+    private boolean isMappingLabel(String rawData) {
+        try {
+            return MAPPING_CHECK_OBJECT_MAPPER.readTree(rawData).path("text").isTextual();
+        } catch (JsonProcessingException | IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    private String mappingCheckLabel(Signer signer, CeremonyEventDto.SignatureMappingLabel label) {
         String affiliation = signer.getAffiliation();
-        String source = (affiliation != null && !affiliation.isBlank()) ? affiliation : signer.getName();
+        String source = (label != CeremonyEventDto.SignatureMappingLabel.NAME && affiliation != null && !affiliation.isBlank()) ? affiliation : signer.getName();
         if (source == null) {
             return "";
         }
-        return source.length() > 5 ? source.substring(0, 5) : source;
+        String trimmed = source.strip();
+        return trimmed.codePointCount(0, trimmed.length()) > 20
+                ? trimmed.substring(0, trimmed.offsetByCodePoints(0, 20)).stripTrailing() : trimmed;
     }
 
     /**

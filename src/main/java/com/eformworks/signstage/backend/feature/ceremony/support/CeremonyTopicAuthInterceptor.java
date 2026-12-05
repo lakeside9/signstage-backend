@@ -19,8 +19,7 @@ import org.springframework.stereotype.Component;
 /**
  * WebSocket 구독 인가. JWT를 쓰지 않는다 — {@code /topic/events/{eventId}/state}를 구독하려면
  * STOMP 네이티브 헤더 {@code eventAccessKey}가 그 이벤트의 진짜 accessKey와 일치해야 한다
- * (signstage-docs business/ceremony-feature-migration-review.md 4.5절 결정). 다른 목적지는
- * 이 인터셉터가 관여하지 않는다.
+ * (signstage-docs business/ceremony-feature-migration-review.md 4.5절 결정). 클라이언트는 해당 경로만 구독할 수 있다.
  *
  * <p>포털(REST)과 같은 인가 원리지만, 채널 인터셉터는 Spring Security 필터에 가까운 저수준
  * 계층이라 {@code SignerPortalService}를 재사용하지 않고 리포지토리를 직접 쓴다.
@@ -38,6 +37,9 @@ public class CeremonyTopicAuthInterceptor implements ChannelInterceptor {
     @Override
     public Message<?> preSend(Message<?> message, MessageChannel channel) {
         StompHeaderAccessor accessor = MessageHeaderAccessor.getAccessor(message, StompHeaderAccessor.class);
+        if (accessor != null && StompCommand.SEND.equals(accessor.getCommand())) {
+            throw new MessagingException("행사 실시간 채널은 구독만 가능합니다.");
+        }
         if (accessor == null || !StompCommand.SUBSCRIBE.equals(accessor.getCommand())) {
             return message;
         }
@@ -45,7 +47,7 @@ public class CeremonyTopicAuthInterceptor implements ChannelInterceptor {
         String destination = accessor.getDestination();
         Matcher matcher = destination != null ? EVENT_STATE_TOPIC_PATTERN.matcher(destination) : null;
         if (matcher == null || !matcher.matches()) {
-            return message;
+            throw new MessagingException("지원하지 않는 행사 구독 경로입니다.");
         }
 
         // accessKey 짐작 시도는 SUBSCRIBE 반복이 주 경로라, 키 일치 검사보다 먼저 IP 기준으로

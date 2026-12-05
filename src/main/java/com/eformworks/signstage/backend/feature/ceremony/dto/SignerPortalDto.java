@@ -2,6 +2,7 @@ package com.eformworks.signstage.backend.feature.ceremony.dto;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import java.time.LocalDateTime;
 import java.util.List;
 import lombok.AllArgsConstructor;
@@ -15,6 +16,11 @@ public final class SignerPortalDto {
     }
 
     public static final class Request {
+
+        public record ReplaceSignature(
+                @NotNull @Size(min = 1, max = 500)
+                List<@NotBlank @Size(max = 100000) String> strokes
+        ) {}
 
         private Request() {
         }

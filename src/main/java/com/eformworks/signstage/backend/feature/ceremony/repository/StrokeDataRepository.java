@@ -12,6 +12,8 @@ public interface StrokeDataRepository extends JpaRepository<StrokeData, Long> {
             Long templateFieldId
     );
 
+    long countByCeremonyEventIdAndSignerIdAndTemplateFieldId(Long ceremonyEventId, Long signerId, Long templateFieldId);
+
     boolean existsByCeremonyEventIdAndSignerIdAndTemplateFieldId(
             Long ceremonyEventId,
             Long signerId,

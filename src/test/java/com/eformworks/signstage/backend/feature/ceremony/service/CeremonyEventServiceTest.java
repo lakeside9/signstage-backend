@@ -576,11 +576,11 @@ class CeremonyEventServiceTest {
 
     /**
      * 서명매핑확인 — 시작 전 MAIN 또는 TEST/REHEARSAL 행사에서 매핑된 서명란마다
-     * 소속명 5자 텍스트를 채워 넣는다({@link CeremonyEventService#runSignatureMappingCheck}).
+     * 소속명 텍스트를 채워 넣는다({@link CeremonyEventService#runSignatureMappingCheck}).
      */
     @ParameterizedTest
     @CsvSource({"TEST,DRAFT", "TEST,READY", "REHEARSAL,DRAFT", "REHEARSAL,READY", "MAIN,DRAFT", "MAIN,READY"})
-    @DisplayName("시작 전 본행사와 테스트/리허설 행사는 매핑된 서명란마다 소속명 5자 텍스트를 채워 넣는다")
+    @DisplayName("시작 전 본행사와 테스트/리허설 행사는 매핑된 서명란마다 소속명 텍스트를 채워 넣는다")
     void runSignatureMappingCheck_startedTestEvent_success(CeremonyEventType eventType, CeremonyEventStatus status) {
         // given
         Ceremony ceremony = ceremony(CEREMONY_ID);
@@ -589,7 +589,7 @@ class CeremonyEventServiceTest {
         ReflectionTestUtils.setField(event, "id", EVENT_ID);
         ReflectionTestUtils.setField(event, "status", status);
 
-        Signer signer = Signer.builder().ceremony(ceremony).name("서명자1").affiliation("경기도청소속기관").accessKey("signer-1").build();
+        Signer signer = Signer.builder().ceremony(ceremony).name("서명자1").affiliation("  1234567890123456789😀가나다  ").accessKey("signer-1").build();
         ReflectionTestUtils.setField(signer, "id", 1L);
         Template contractTemplate = template(101L, ceremony, TemplateDocumentRole.CONTRACT);
         TemplateField contractField = TemplateField.builder()
@@ -605,14 +605,21 @@ class CeremonyEventServiceTest {
         given(templateFieldRepository.findAllByTemplateId(101L)).willReturn(List.of(contractField));
 
         // when
-        eventService.runSignatureMappingCheck(ORGANIZATION_ID, CEREMONY_ID, EVENT_ID, CURRENT_USER_ID);
+        eventService.runSignatureMappingCheck(ORGANIZATION_ID, CEREMONY_ID, EVENT_ID, CURRENT_USER_ID, null);
 
         // then
         assertThat(event.getStatus()).isEqualTo(status);
         ArgumentCaptor<StrokeData> captor = ArgumentCaptor.forClass(StrokeData.class);
         verify(strokeDataRepository).save(captor.capture());
-        assertThat(captor.getValue().getRawData()).isEqualTo("{\"text\":\"경기도청소\"}");
-        verify(ceremonyRealtimeNotifier).notifyStrokeSubmitted(eq(EVENT_ID), eq(1L), eq(501L), eq(1), eq("{\"text\":\"경기도청소\"}"));
+        assertThat(captor.getValue().getRawData()).isEqualTo("{\"text\":\"1234567890123456789😀\"}");
+        verify(ceremonyRealtimeNotifier).notifyStrokeSubmitted(eq(EVENT_ID), eq(1L), eq(501L), eq(1), eq("{\"text\":\"1234567890123456789😀\"}"));
+
+        StrokeData oldLabel = captor.getValue();
+        given(strokeDataRepository.findAllByCeremonyEventId(EVENT_ID)).willReturn(List.of(oldLabel));
+        eventService.runSignatureMappingCheck(ORGANIZATION_ID, CEREMONY_ID, EVENT_ID, CURRENT_USER_ID,
+                CeremonyEventDto.SignatureMappingLabel.NAME);
+        verify(strokeDataRepository).delete(oldLabel);
+        verify(ceremonyRealtimeNotifier).notifyStrokeSubmitted(EVENT_ID, 1L, 501L, 1, "{\"text\":\"서명자1\"}");
     }
 
     @ParameterizedTest
@@ -628,7 +635,7 @@ class CeremonyEventServiceTest {
         given(ceremonyEventRepository.findByIdForUpdate(EVENT_ID)).willReturn(Optional.of(event));
 
         // when & then
-        assertThatThrownBy(() -> eventService.runSignatureMappingCheck(ORGANIZATION_ID, CEREMONY_ID, EVENT_ID, CURRENT_USER_ID))
+        assertThatThrownBy(() -> eventService.runSignatureMappingCheck(ORGANIZATION_ID, CEREMONY_ID, EVENT_ID, CURRENT_USER_ID, null))
                 .isInstanceOf(ApplicationException.class)
                 .extracting(ex -> ((ApplicationException) ex).getErrorCode())
                 .isEqualTo(CeremonyErrorCode.EVENT_MAPPING_CHECK_NOT_ALLOWED);
@@ -650,7 +657,7 @@ class CeremonyEventServiceTest {
         given(ceremonyEventRepository.findByIdForUpdate(EVENT_ID)).willReturn(Optional.of(event));
 
         // when & then
-        assertThatThrownBy(() -> eventService.runSignatureMappingCheck(ORGANIZATION_ID, CEREMONY_ID, EVENT_ID, CURRENT_USER_ID))
+        assertThatThrownBy(() -> eventService.runSignatureMappingCheck(ORGANIZATION_ID, CEREMONY_ID, EVENT_ID, CURRENT_USER_ID, null))
                 .isInstanceOf(ApplicationException.class)
                 .extracting(ex -> ((ApplicationException) ex).getErrorCode())
                 .isEqualTo(CeremonyErrorCode.EVENT_MAPPING_CHECK_NOT_ALLOWED);
@@ -658,7 +665,7 @@ class CeremonyEventServiceTest {
     }
 
     @Test
-    @DisplayName("서명매핑확인 - 이미 획이 있는 서명란(실 서명자가 그렸거나 이전 확인 결과)은 건드리지 않는다")
+    @DisplayName("서명매핑확인 - 이미 획이 있는 서명란(실 서명자가 그린 획)은 건드리지 않는다")
     void runSignatureMappingCheck_skipsFieldsWithExistingStrokes() {
         // given
         Ceremony ceremony = ceremony(CEREMONY_ID);
@@ -680,10 +687,11 @@ class CeremonyEventServiceTest {
         given(ceremonyEventRepository.findByIdForUpdate(EVENT_ID)).willReturn(Optional.of(event));
         given(ceremonyTemplateRepository.findAllByCeremonyEventId(EVENT_ID)).willReturn(List.of(contractMapping));
         given(templateFieldRepository.findAllByTemplateId(101L)).willReturn(List.of(contractField));
-        given(strokeDataRepository.existsByCeremonyEventIdAndSignerIdAndTemplateFieldId(EVENT_ID, 1L, 501L)).willReturn(true);
+        given(strokeDataRepository.findAllByCeremonyEventId(EVENT_ID)).willReturn(List.of(
+                StrokeData.builder().templateField(contractField).signer(signer).rawData("[[0,0],[1,1]]").build()));
 
         // when
-        eventService.runSignatureMappingCheck(ORGANIZATION_ID, CEREMONY_ID, EVENT_ID, CURRENT_USER_ID);
+        eventService.runSignatureMappingCheck(ORGANIZATION_ID, CEREMONY_ID, EVENT_ID, CURRENT_USER_ID, null);
 
         // then
         verify(strokeDataRepository, never()).save(any());
